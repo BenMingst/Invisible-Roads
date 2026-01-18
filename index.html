@@ -1,0 +1,2281 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Invisible Roads</title>
+
+    <!--
+      AUDIT / OVERVIEW
+      ----------------
+      This is a single-file, static web app (HTML + CSS + JS) that:
+      - renders a Leaflet map (OpenStreetMap tiles)
+      - loads a dataset of ALPR camera nodes (JSON)
+      - displays ALPR markers with lightweight viewport-based clustering
+      - offers a simple routing flow (start + destination) with camera-avoidance heuristics
+
+      The page is intentionally "no-build": no bundler, no framework, no transpilation.
+      Everything lives in this file except external Leaflet CDN assets and the local JSON.
+    -->
+
+    <!-- Inline favicon to avoid /favicon.ico 404 noise -->
+    <link
+      rel="icon"
+      href='data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="%234aa3ff" d="M7 7h10l1.5 2H22v10H2V9h3.5L7 7Z"/></svg>'
+    />
+
+    <!--
+      Leaflet: dependency-free map renderer.
+      - integrity/crossorigin enables Subresource Integrity (SRI) verification.
+      - If you switch versions, update the SRI hashes.
+    -->
+    <link
+      rel="stylesheet"
+      href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+      integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
+      crossorigin=""
+    />
+
+    <style>
+      :root {
+        /*
+          CSS theme tokens
+          ----------------
+          Use CSS custom properties so the UI can swap themes (dark/light) and
+          keep color choices consistent across components.
+        */
+        color-scheme: light dark;
+        --bg: #0b0d10;
+        --panel: color-mix(in oklab, var(--bg) 86%, white);
+        --text: #e8eef6;
+        --muted: #a9b3c1;
+        --border: color-mix(in oklab, var(--text) 20%, transparent);
+        --accent: #4aa3ff;
+        --danger: #ff5d5d;
+        --shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+      }
+
+      /* Light-mode fallback (if user prefers light) */
+      @media (prefers-color-scheme: light) {
+        :root {
+          --bg: #f6f7f9;
+          --panel: #ffffff;
+          --text: #101419;
+          --muted: #5b6777;
+          --border: rgba(16, 20, 25, 0.14);
+          --accent: #0b66ff;
+          --danger: #cc2b2b;
+          --shadow: 0 10px 30px rgba(0, 0, 0, 0.12);
+        }
+      }
+
+      html,
+      body {
+        /* Full-viewport app: map fills the entire page. */
+        height: 100%;
+        margin: 0;
+        background: var(--bg);
+        color: var(--text);
+        font-family:
+          system-ui,
+          -apple-system,
+          Segoe UI,
+          Roboto,
+          Helvetica,
+          Arial,
+          "Apple Color Emoji",
+          "Segoe UI Emoji";
+      }
+
+      #app {
+        /*
+          Relative positioning allows the map to be the "base layer" while
+          panels (topbar/cornerpanel) are absolutely positioned overlays.
+        */
+        height: 100%;
+        position: relative;
+      }
+
+      input[type="search"] {
+        /* Unified search field styling for destination + origin inputs. */
+        width: 100%;
+        min-width: 0;
+        padding: 10px 12px;
+        border-radius: 10px;
+        border: 1px solid var(--border);
+        background: color-mix(in oklab, var(--panel) 88%, transparent);
+        color: var(--text);
+        outline: none;
+      }
+      input[type="search"]::placeholder {
+        color: var(--muted);
+      }
+      input[type="search"]:focus {
+        border-color: color-mix(in oklab, var(--accent) 70%, var(--border));
+        box-shadow: 0 0 0 3px
+          color-mix(in oklab, var(--accent) 25%, transparent);
+      }
+
+      .btn {
+        /* Basic button styling; variants are defined below (.primary, .danger). */
+        appearance: none;
+        border: 1px solid var(--border);
+        background: color-mix(in oklab, var(--panel) 88%, transparent);
+        color: var(--text);
+        padding: 10px 12px;
+        border-radius: 10px;
+        cursor: pointer;
+        user-select: none;
+        white-space: nowrap;
+      }
+      .btn:hover {
+        border-color: color-mix(in oklab, var(--text) 28%, var(--border));
+      }
+      .btn:active {
+        transform: translateY(1px);
+      }
+      .btn.primary {
+        border-color: color-mix(in oklab, var(--accent) 55%, var(--border));
+      }
+      .btn.danger {
+        border-color: color-mix(in oklab, var(--danger) 55%, var(--border));
+      }
+
+      /* App overlays (Maps/Waze-like) */
+      .topbar {
+        /* Top-left overlay containing the trip inputs. */
+        position: absolute;
+        left: 10px;
+        right: auto;
+        top: 0;
+        z-index: 1100;
+        padding: 10px;
+        pointer-events: none;
+      }
+
+      .cornerpanel {
+        /* Top-right overlay for dataset/about metadata. */
+        position: absolute;
+        right: 10px;
+        top: 0;
+        z-index: 1100;
+        padding: 10px;
+        pointer-events: none;
+      }
+
+      .cornerpanel-inner {
+        /*
+          "Glass" panel: translucent background + blur.
+          pointer-events: auto is crucial because the parent overlays have
+          pointer-events: none so clicks fall through to the map.
+        */
+        pointer-events: auto;
+        width: min(420px, calc(100vw - 20px));
+        background: color-mix(in oklab, var(--panel) 92%, transparent);
+        backdrop-filter: blur(10px);
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        padding: 10px 12px;
+        box-shadow: var(--shadow);
+        display: grid;
+        gap: 8px;
+      }
+
+      .cornerpanel-title {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 10px;
+      }
+
+      .cornerpanel-title h1 {
+        margin: 0;
+        font-size: 14px;
+        font-weight: 750;
+        letter-spacing: 0.2px;
+      }
+
+      .cornerpanel-title .meta {
+        font-size: 12px;
+        color: var(--muted);
+        white-space: nowrap;
+      }
+
+      .cornerpanel p {
+        margin: 0;
+        font-size: 12.5px;
+        line-height: 1.35;
+        color: color-mix(in oklab, var(--text) 92%, var(--muted));
+      }
+
+      .cornerpanel a {
+        color: var(--accent);
+        text-decoration: none;
+      }
+
+      .cornerpanel a:hover {
+        text-decoration: underline;
+      }
+
+      .cornerpanel .tiny {
+        font-size: 11.5px;
+        color: var(--muted);
+      }
+
+      .topbar-inner {
+        /*
+          The trip UI container.
+          Uses a grid so it collapses naturally on small screens.
+        */
+        pointer-events: auto;
+        display: grid;
+        grid-template-columns: 1fr;
+        gap: 10px;
+        align-items: center;
+        width: min(420px, calc(100vw - 20px));
+        background: color-mix(in oklab, var(--panel) 92%, transparent);
+        backdrop-filter: blur(10px);
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        padding: 10px;
+        box-shadow: var(--shadow);
+      }
+
+      .prompt {
+        font-size: 14px;
+        font-weight: 650;
+        color: color-mix(in oklab, var(--text) 92%, var(--muted));
+      }
+
+      .hidden {
+        /* Utility class used to reveal the origin input only after destination is set. */
+        display: none !important;
+      }
+
+      /* Legacy UI containers removed (kept here only for safety if reintroduced). */
+      #base,
+      .fabcol,
+      .sheet {
+        /*
+          AUDIT NOTE:
+          These selectors correspond to an older UI. They are forced hidden so
+          the current minimal UI stays clean even if older markup gets re-added.
+        */
+        display: none !important;
+      }
+
+      .searchbox {
+        display: grid;
+        grid-template-columns: 1fr auto;
+        gap: 8px;
+        align-items: center;
+        min-width: 0;
+      }
+
+      .fabcol {
+        position: absolute;
+        right: 12px;
+        top: 74px;
+        z-index: 1100;
+        display: grid;
+        gap: 10px;
+        pointer-events: none;
+      }
+
+      .fab {
+        pointer-events: auto;
+        width: 44px;
+        height: 44px;
+        border-radius: 999px;
+        display: grid;
+        place-items: center;
+        padding: 0;
+        font-weight: 700;
+        box-shadow: var(--shadow);
+      }
+
+      .sheet {
+        position: absolute;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        z-index: 1100;
+        padding: 10px;
+        pointer-events: none;
+      }
+
+      .sheet-inner {
+        pointer-events: auto;
+        background: color-mix(in oklab, var(--panel) 92%, transparent);
+        backdrop-filter: blur(10px);
+        border: 1px solid var(--border);
+        border-radius: 16px;
+        box-shadow: var(--shadow);
+        overflow: hidden;
+      }
+
+      .sheet-handle {
+        height: 22px;
+        display: grid;
+        place-items: center;
+      }
+
+      .sheet-handle::before {
+        content: "";
+        width: 46px;
+        height: 5px;
+        border-radius: 999px;
+        background: color-mix(in oklab, var(--muted) 45%, transparent);
+      }
+
+      .sheet-body {
+        padding: 10px;
+        display: grid;
+        gap: 10px;
+      }
+
+      .row {
+        display: grid;
+        grid-template-columns: 1fr auto;
+        gap: 10px;
+        align-items: center;
+      }
+
+      .field {
+        display: grid;
+        gap: 4px;
+        min-width: 0;
+      }
+
+      .label {
+        font-size: 12px;
+        color: var(--muted);
+      }
+
+      .value {
+        font-size: 14px;
+        color: var(--text);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .split {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 10px;
+      }
+
+      .pill {
+        display: inline-flex;
+        gap: 10px;
+        align-items: center;
+        padding: 6px 10px;
+        border-radius: 999px;
+        border: 1px solid var(--border);
+        background: color-mix(in oklab, var(--panel) 86%, transparent);
+        max-width: 100%;
+      }
+      .pill code {
+        font-family:
+          ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
+          "Liberation Mono", "Courier New", monospace;
+        font-size: 12px;
+        color: color-mix(in oklab, var(--text) 88%, var(--muted));
+      }
+      .pill .dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 999px;
+        background: var(--muted);
+      }
+      .pill .dot.ok {
+        background: #2ecc71;
+      }
+      .pill .dot.warn {
+        background: #f1c40f;
+      }
+      .pill .dot.bad {
+        background: #e74c3c;
+      }
+
+      .steps {
+        max-height: min(34vh, 320px);
+        overflow: auto;
+        margin: 0;
+        padding: 0 0 0 18px;
+        color: color-mix(in oklab, var(--text) 86%, var(--muted));
+        font-size: 13px;
+        line-height: 1.35;
+      }
+
+      .steps li {
+        margin: 6px 0;
+      }
+
+      #map {
+        /* Leaflet mount point. Must be sized (height/width) for Leaflet to render. */
+        height: 100%;
+        width: 100%;
+      }
+
+      /* Keep Leaflet popups readable in dark mode */
+      .leaflet-popup-content-wrapper,
+      .leaflet-popup-tip {
+        /* Leaflet defaults are light; override to match our theme. */
+        background: var(--panel);
+        color: var(--text);
+        border: 1px solid var(--border);
+      }
+
+      /* ALPR camera marker + FOV styling */
+      .alpr-camera {
+        /* Wrapper around the inline SVG camera glyph. */
+        width: 18px;
+        height: 18px;
+        transform-origin: 50% 50%;
+        filter: drop-shadow(0 2px 3px rgba(0, 0, 0, 0.4));
+      }
+      .alpr-camera svg {
+        display: block;
+      }
+
+      /* ALPR cluster bubble */
+      .alpr-bubble {
+        /* A simple "count" marker for clustered cameras at low zoom. */
+        width: 30px;
+        height: 30px;
+        border-radius: 999px;
+        background: color-mix(in oklab, var(--danger) 78%, transparent);
+        border: 2px solid color-mix(in oklab, var(--panel) 55%, transparent);
+        color: var(--text);
+        display: grid;
+        place-items: center;
+        font-weight: 700;
+        font-size: 12px;
+        box-shadow: var(--shadow);
+        user-select: none;
+      }
+      .alpr-bubble.small {
+        width: 26px;
+        height: 26px;
+        font-size: 11px;
+      }
+      .alpr-bubble.large {
+        width: 34px;
+        height: 34px;
+        font-size: 12px;
+      }
+      .alpr-bubble.xl {
+        width: 38px;
+        height: 38px;
+        font-size: 13px;
+      }
+      .alpr-fov {
+        /* Field-of-view polygon for cameras with direction metadata (rendered at higher zoom). */
+        stroke: rgba(255, 93, 93, 0.75);
+        fill: rgba(255, 93, 93, 0.18);
+        stroke-width: 1;
+      }
+
+      /* Small screens */
+      @media (max-width: 700px) {
+        .topbar-inner {
+          grid-template-columns: 1fr;
+        }
+        .split {
+          grid-template-columns: 1fr;
+        }
+      }
+    </style>
+  </head>
+
+  <body>
+    <div id="app">
+      <!-- Leaflet map canvas -->
+      <div id="map" aria-label="Map"></div>
+
+      <!--
+        Trip / routing UI
+        - Destination search is always shown.
+        - Origin search is initially hidden and shown after destination is set.
+      -->
+      <div class="topbar" aria-label="Trip">
+        <div class="topbar-inner">
+          <div class="prompt" id="toPrompt">Where do you want to go?</div>
+          <div class="searchbox" role="search">
+            <input
+              id="to"
+              type="search"
+              placeholder="Search destination or paste “lat,lng”"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button id="toGo" class="btn primary" type="button">Search</button>
+          </div>
+
+          <div id="fromWrap" class="hidden">
+            <div class="prompt">From where?</div>
+            <div class="searchbox" role="search">
+              <input
+                id="from"
+                type="search"
+                placeholder="From where? (or paste “lat,lng”)"
+                autocomplete="off"
+                spellcheck="false"
+              />
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Dataset/about panel (top-right) -->
+      <div class="cornerpanel" aria-label="About">
+        <div class="cornerpanel-inner">
+          <div class="cornerpanel-title">
+            <h1>Invisible Roads</h1>
+            <div class="meta">
+              Last updated <span id="alprLastUpdated">--</span>
+            </div>
+          </div>
+          <p>
+            <strong><span id="alprDatasetCount">--</span></strong> ALPR cameras
+            listed on this map from
+            <span id="alprSource"
+              >OpenStreetMap contributors (Overpass API)</span
+            >.
+          </p>
+          <p>
+            Open-source, privacy-focused route planner.
+            <a
+              href="https://github.com/BenMingst/Invisible-Roads"
+              target="_blank"
+              rel="noopener noreferrer"
+              >GitHub</a
+            >
+          </p>
+          <p class="tiny">
+            Provided “as is” with no warranties.
+            <a href="legal.html">Legal &amp; license</a>
+          </p>
+        </div>
+      </div>
+    </div>
+
+    <!-- Leaflet JS runtime (must load before the inline script uses `L`) -->
+    <script
+      src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+      integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
+      crossorigin=""
+    ></script>
+    <script>
+      /**
+       * Invisible Roads (single-file app)
+       * --------------------------------
+       * Key components:
+       * 1) Leaflet map + basemap tiles (OpenStreetMap).
+       * 2) ALPR overlay rendered from a local JSON dataset.
+       * 3) Routing using OSRM (online) with a camera-avoidance heuristic.
+       *    - fallback to a local grid router when OSRM fails.
+       *
+       * POLICY / OPERATIONAL NOTES
+       * - OpenStreetMap tiles: usage policy applies; for production, use a paid/provider tile service.
+       * - Nominatim search: usage policy applies; for production, run your own or use a commercial geocoder.
+       * - OSRM demo endpoint is best-effort; it may rate-limit or be unavailable.
+       */
+
+      const $ = (id) => document.getElementById(id);
+
+      // --------------------------
+      // DOM references (UI)
+      // --------------------------
+      const toInput = $("to");
+      const toGoBtn = $("toGo");
+      const fromWrap = $("fromWrap");
+      const fromInput = $("from");
+      // AUDIT NOTE:
+      // There is no element with id="useLoc" in the current HTML, so this stays null.
+      // The handler below is guarded by `if (useLocBtn) ...`, so it is safe.
+      // If you add a "Use my location" button in the future, give it id="useLoc".
+      const useLocBtn = $("useLoc");
+
+      const alprDatasetCountEl = $("alprDatasetCount");
+      const alprLastUpdatedEl = $("alprLastUpdated");
+      const alprSourceEl = $("alprSource");
+
+      // --------------------------
+      // Legacy UI hooks (intentionally null)
+      // --------------------------
+      // Old UI elements were removed. These remain as null placeholders so the
+      // core logic can keep calling helpers without constantly checking DOM.
+      const statusText = null;
+      const netDot = null;
+      const pos = null;
+      const routeSummary = null;
+      const routeSteps = null;
+      const avoidCamsEl = null;
+      const alprText = null;
+
+      const setStatus = (msg, level = "ok") => {
+        // Minimal UI: status pill removed. This function is retained as a no-op.
+        if (statusText) statusText.textContent = msg;
+        if (netDot) netDot.className = "dot " + (level || "");
+        void level;
+      };
+
+      const setAlprStatus = (msg) => {
+        if (!alprText) return;
+        alprText.textContent = String(msg || "");
+      };
+
+      const setAlprMeta = ({ datasetCount, lastUpdatedText, sourceText }) => {
+        // Updates the about panel at top-right.
+        if (alprDatasetCountEl && datasetCount != null) {
+          alprDatasetCountEl.textContent =
+            Number(datasetCount).toLocaleString();
+        }
+        if (alprLastUpdatedEl && lastUpdatedText != null) {
+          alprLastUpdatedEl.textContent = String(lastUpdatedText);
+        }
+        if (alprSourceEl && sourceText != null) {
+          alprSourceEl.textContent = String(sourceText);
+        }
+      };
+
+      const formatHttpDateToLocalMDY = (httpDate) => {
+        // Convert an HTTP Last-Modified header (RFC 1123) into a simple local date string.
+        // Example: "Sun, 18 Jan 2026 20:57:00 GMT" -> "01/18/2026" (local).
+        const d = new Date(String(httpDate || ""));
+        if (!Number.isFinite(d.getTime())) return null;
+        const mm = String(d.getMonth() + 1).padStart(2, "0");
+        const dd = String(d.getDate()).padStart(2, "0");
+        const yyyy = String(d.getFullYear());
+        return `${mm}/${dd}/${yyyy}`;
+      };
+
+      const setRouteSummary = (s) => {
+        if (!routeSummary) return;
+        routeSummary.textContent = s || "";
+      };
+
+      const setSteps = (items) => {
+        if (!routeSteps) return;
+        routeSteps.innerHTML = "";
+        const arr = Array.isArray(items) ? items : [];
+        for (const it of arr) {
+          const li = document.createElement("li");
+          li.textContent = String(it);
+          routeSteps.appendChild(li);
+        }
+      };
+
+      const fmt = (n) => (Math.round(n * 1e5) / 1e5).toFixed(5);
+
+      // --------------------------
+      // Coordinate parsing helpers
+      // --------------------------
+      // We allow two kinds of user input:
+      // 1) A place name / address (resolved via Nominatim)
+      // 2) A literal coordinate pair like "40.7128,-74.0060"
+      const isProbablyLatLng = (s) =>
+        /^\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*$/.test(s);
+
+      const parseLatLng = (s) => {
+        const [a, b] = s.split(",").map((x) => Number(String(x).trim()));
+        if (!Number.isFinite(a) || !Number.isFinite(b)) return null;
+        if (a < -90 || a > 90 || b < -180 || b > 180) return null;
+        return { lat: a, lng: b };
+      };
+
+      // Basemaps (two simple options, both OSM-based)
+      // AUDIT NOTE:
+      // `OSM_HOT` is defined but not currently exposed in UI.
+      // If you add a basemap toggle, you can switch tile layers at runtime.
+      const OSM_STANDARD = L.tileLayer(
+        "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+        {
+          maxZoom: 19,
+          attribution:
+            '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+        },
+      );
+      const OSM_HOT = L.tileLayer(
+        "https://{s}.tile.openstreetmap.fr/hot/{z}/{x}/{y}.png",
+        {
+          subdomains: "abc",
+          maxZoom: 19,
+          attribution:
+            '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors, Tiles style: <a href="https://www.hotosm.org/">HOT</a>',
+        },
+      );
+
+      const map = L.map("map", {
+        // zoomControl false: reduces UI clutter; you can add your own controls later.
+        zoomControl: false,
+        preferCanvas: true,
+        worldCopyJump: true,
+      }).setView([20, 0], 2);
+
+      // --------------------------
+      // ALPR layer (loaded from local JSON)
+      // --------------------------
+      const alprLayer = L.layerGroup();
+      // alprLoadedCount tracks how many markers we rendered on the last viewport refresh.
+      // (This is different from alprNodes.length, which is the full dataset size.)
+      let alprLoadedCount = 0;
+      let alprNodes = [];
+      let alprLastUpdated = null;
+
+      // currentBase is a placeholder for a basemap toggle feature (not implemented in UI).
+      let currentBase = "OSM";
+      OSM_STANDARD.addTo(map);
+
+      // Show ALPR points by default (layer is empty until load completes)
+      alprLayer.addTo(map);
+
+      // Keep the surface clean: no scale control.
+
+      // Marker management
+      let marker = null;
+
+      // Route management
+      let routeA = null;
+      let routeB = null;
+      let routeLine = null;
+      let routeAMarker = null;
+      let routeBMarker = null;
+      // Minimal UI: no pick mode; start/destination are set via the two text boxes.
+
+      const setMarker = ({ lat, lng }, label = "Pinned location") => {
+        // Single draggable pin used for ad-hoc exploration (and also re-used for A/B selection feedback).
+        if (!marker) {
+          marker = L.marker([lat, lng], { draggable: true }).addTo(map);
+          marker.on("dragend", () => {
+            const p = marker.getLatLng();
+            setStatus(`Pin moved: ${fmt(p.lat)}, ${fmt(p.lng)}`, "ok");
+            updatePos();
+          });
+        }
+        marker.setLatLng([lat, lng]);
+        marker.bindPopup(
+          `<strong>${escapeHtml(label)}</strong><br /><code>${fmt(lat)}, ${fmt(
+            lng,
+          )}</code>`,
+        );
+        marker.openPopup();
+      };
+
+      const clearMarker = () => {
+        // Remove the draggable pin (does not affect route endpoints A/B).
+        if (marker) {
+          map.removeLayer(marker);
+          marker = null;
+        }
+      };
+
+      const clearRoute = () => {
+        // Reset all routing state and remove any drawn route line/endpoints.
+        // AUDIT NOTE: The current UI doesn't expose a "Clear route" button.
+        routeA = null;
+        routeB = null;
+        setRouteSummary("No route.");
+        setSteps([]);
+        if (routeLine) {
+          map.removeLayer(routeLine);
+          routeLine = null;
+        }
+        if (routeAMarker) {
+          map.removeLayer(routeAMarker);
+          routeAMarker = null;
+        }
+        if (routeBMarker) {
+          map.removeLayer(routeBMarker);
+          routeBMarker = null;
+        }
+      };
+
+      const getActivePoint = () => {
+        // Helper used by older UI modes:
+        // if a user has pinned a marker, return that; otherwise return map center.
+        if (marker) {
+          const p = marker.getLatLng();
+          return { lat: p.lat, lng: p.lng };
+        }
+        const c = map.getCenter();
+        return { lat: c.lat, lng: c.lng };
+      };
+
+      const renderRouteEndpoints = () => {
+        // Draw A (start) and B (destination) markers as circle markers.
+        if (routeAMarker) map.removeLayer(routeAMarker);
+        if (routeBMarker) map.removeLayer(routeBMarker);
+        routeAMarker = null;
+        routeBMarker = null;
+        if (routeA) {
+          routeAMarker = L.circleMarker([routeA.lat, routeA.lng], {
+            radius: 7,
+            color: "#2ecc71",
+            fillColor: "#2ecc71",
+            fillOpacity: 0.85,
+            weight: 2,
+          })
+            .addTo(map)
+            .bindPopup(
+              `<strong>A (start)</strong><br /><code>${fmt(routeA.lat)}, ${fmt(
+                routeA.lng,
+              )}</code>`,
+            );
+        }
+        if (routeB) {
+          routeBMarker = L.circleMarker([routeB.lat, routeB.lng], {
+            radius: 7,
+            color: "#ff5d5d",
+            fillColor: "#ff5d5d",
+            fillOpacity: 0.85,
+            weight: 2,
+          })
+            .addTo(map)
+            .bindPopup(
+              `<strong>B (end)</strong><br /><code>${fmt(routeB.lat)}, ${fmt(
+                routeB.lng,
+              )}</code>`,
+            );
+        }
+      };
+
+      const clearAlprs = () => {
+        // Clear the overlay + cached dataset.
+        // Not currently called (we always keep the dataset once loaded).
+        alprLayer.clearLayers();
+        alprLoadedCount = 0;
+        alprNodes = [];
+      };
+
+      const updatePos = () => {
+        const c = map.getCenter();
+        if (!pos) return;
+        pos.textContent = `lat ${fmt(c.lat)}, lng ${fmt(c.lng)} · z ${map.getZoom()}`;
+      };
+      if (pos) {
+        map.on("moveend zoomend", updatePos);
+        updatePos();
+      }
+
+      // Click: drop a simple pin (not part of the trip UI).
+      map.on("click", (e) => {
+        setMarker(e.latlng, "Pinned");
+      });
+
+      // Right-click: copy lat,lng
+      map.on("contextmenu", async (e) => {
+        // Note: Clipboard API requires a secure context (HTTPS) in most browsers.
+        // Localhost is typically treated as secure.
+        const text = `${fmt(e.latlng.lat)}, ${fmt(e.latlng.lng)}`;
+        try {
+          await navigator.clipboard.writeText(text);
+          setStatus(`Copied to clipboard: ${text}`, "ok");
+        } catch {
+          setStatus(`Copy failed. Coordinates: ${text}`, "warn");
+        }
+      });
+
+      const showFromUi = () => {
+        // Reveal the origin input after destination is set.
+        if (!fromWrap) return;
+        fromWrap.classList.remove("hidden");
+      };
+
+      const resolvePlace = async (raw) => {
+        // Resolve a user query into a {lat,lng,label}:
+        // - if the input looks like "lat,lng" we parse it directly
+        // - otherwise we call Nominatim (OSM's search service)
+        const q = String(raw || "").trim();
+        if (!q) return null;
+
+        if (isProbablyLatLng(q)) {
+          const ll = parseLatLng(q);
+          if (!ll) return null;
+          return { ...ll, label: "Coordinates" };
+        }
+
+        const url = new URL("https://nominatim.openstreetmap.org/search");
+        url.searchParams.set("format", "json");
+        url.searchParams.set("limit", "1");
+        url.searchParams.set("q", q);
+        const res = await fetch(url.toString(), {
+          headers: { Accept: "application/json" },
+        });
+        if (!res.ok) throw new Error(`Search HTTP ${res.status}`);
+        const data = await res.json();
+        if (!Array.isArray(data) || data.length === 0) return null;
+        const first = data[0];
+        const ll = { lat: Number(first.lat), lng: Number(first.lon) };
+        if (!Number.isFinite(ll.lat) || !Number.isFinite(ll.lng)) return null;
+        return { ...ll, label: first.display_name || q };
+      };
+
+      const setDestinationFromQuery = async () => {
+        // Destination = routeB
+        // Flow:
+        // - resolve user text to coordinates
+        // - set routeB
+        // - zoom to destination and drop a pin
+        // - reveal origin input
+        const q = toInput ? toInput.value : "";
+        if (!String(q || "").trim()) return;
+        const place = await resolvePlace(q);
+        if (!place) return;
+        routeB = { lat: place.lat, lng: place.lng };
+        renderRouteEndpoints();
+        map.setView([place.lat, place.lng], Math.max(map.getZoom(), 14), {
+          animate: true,
+        });
+        setMarker(place, place.label || "Destination");
+        showFromUi();
+        if (fromInput) fromInput.focus();
+        if (routeA) computeRoute();
+      };
+
+      const setOriginFromQuery = async () => {
+        // Origin = routeA
+        // Flow mirrors destination:
+        // - resolve origin
+        // - set routeA
+        // - zoom to origin
+        // - if we already have a destination, compute route
+        const q = fromInput ? fromInput.value : "";
+        if (!String(q || "").trim()) return;
+        const place = await resolvePlace(q);
+        if (!place) return;
+        routeA = { lat: place.lat, lng: place.lng };
+        renderRouteEndpoints();
+        map.setView([place.lat, place.lng], Math.max(map.getZoom(), 14), {
+          animate: true,
+        });
+        setMarker(place, place.label || "Origin");
+        if (routeB) computeRoute();
+      };
+
+      if (toGoBtn)
+        toGoBtn.addEventListener("click", () => void setDestinationFromQuery());
+      if (toInput)
+        toInput.addEventListener("keydown", (e) => {
+          if (e.key === "Enter") void setDestinationFromQuery();
+        });
+
+      if (fromInput)
+        fromInput.addEventListener("keydown", (e) => {
+          if (e.key === "Enter") void setOriginFromQuery();
+        });
+
+      if (useLocBtn)
+        useLocBtn.addEventListener("click", () => {
+          if (!("geolocation" in navigator)) return;
+          navigator.geolocation.getCurrentPosition(
+            (pos) => {
+              const ll = {
+                lat: pos.coords.latitude,
+                lng: pos.coords.longitude,
+              };
+              routeA = ll;
+              renderRouteEndpoints();
+              map.setView([ll.lat, ll.lng], Math.max(map.getZoom(), 14), {
+                animate: true,
+              });
+              setMarker(ll, "Your location");
+              if (routeB) computeRoute();
+            },
+            () => {},
+            { enableHighAccuracy: true, timeout: 8000 },
+          );
+        });
+
+      // Route UI
+      // (Set A/B moved to bottom sheet pick buttons.)
+
+      // Online/offline indicator removed from UI.
+
+      // Load ALPR nodes JSON and display them on the map
+      // AUDIT NOTE:
+      // The repository stores the dataset at "media/us-alpr-nodes.json".
+      // Earlier iterations used "data/us-alpr-nodes.json"; that path would 404.
+      const loadAlprs = async (url = "media/us-alpr-nodes.json") => {
+        try {
+          setStatus("Loading ALPR nodes…", "warn");
+          const res = await fetch(url, {
+            headers: { Accept: "application/json" },
+          });
+          if (!res.ok) {
+            setStatus(`ALPR JSON HTTP ${res.status}.`, "bad");
+            return;
+          }
+
+          // Prefer server-provided Last-Modified (works for static hosting and local servers).
+          const lastMod = res.headers.get("Last-Modified");
+          alprLastUpdated = formatHttpDateToLocalMDY(lastMod);
+
+          const nodes = await res.json();
+          if (!Array.isArray(nodes)) {
+            setStatus("ALPR JSON unexpected format.", "bad");
+            return;
+          }
+
+          // Keep normalized nodes in memory; render subset based on viewport.
+          alprNodes = nodes
+            .filter((n) => n && typeof n === "object")
+            .map((n) => ({
+              id: n.id,
+              lat: Number(n.lat),
+              lon: Number(n.lon),
+              tags: n.tags && typeof n.tags === "object" ? n.tags : {},
+            }))
+            .filter((n) => Number.isFinite(n.lat) && Number.isFinite(n.lon));
+
+          setAlprMeta({
+            datasetCount: alprNodes.length,
+            lastUpdatedText: alprLastUpdated || "--",
+            sourceText: "OpenStreetMap contributors (Overpass API)",
+          });
+
+          renderAlprs();
+          setAlprStatus(
+            `Cams: ${alprNodes.length.toLocaleString()} loaded (viewport rendering)`,
+          );
+          setStatus(
+            `Loaded ${alprNodes.length.toLocaleString()} ALPR nodes.`,
+            "ok",
+          );
+        } catch (e) {
+          setStatus(
+            `ALPR load failed: ${String(e && e.message ? e.message : e)}`,
+            "bad",
+          );
+        }
+      };
+
+      const parseDirectionDeg = (v) => {
+        // Parse a direction angle in degrees from a tag value; normalize to [0, 360).
+        if (v == null) return null;
+        const m = String(v).match(/-?\d+(?:\.\d+)?/);
+        if (!m) return null;
+        const deg = Number(m[0]);
+        if (!Number.isFinite(deg)) return null;
+        return ((deg % 360) + 360) % 360;
+      };
+
+      // Spherical destination point.
+      const destPoint = (latDeg, lonDeg, bearingDeg, distanceM) => {
+        // Compute a point at a given bearing+distance from a lat/lon on a sphere.
+        // Used for drawing camera field-of-view wedges.
+        const R = 6371000;
+        const brng = (bearingDeg * Math.PI) / 180;
+        const lat1 = (latDeg * Math.PI) / 180;
+        const lon1 = (lonDeg * Math.PI) / 180;
+        const dr = distanceM / R;
+
+        const sinLat1 = Math.sin(lat1);
+        const cosLat1 = Math.cos(lat1);
+        const sinDr = Math.sin(dr);
+        const cosDr = Math.cos(dr);
+
+        const lat2 = Math.asin(
+          sinLat1 * cosDr + cosLat1 * sinDr * Math.cos(brng),
+        );
+        const lon2 =
+          lon1 +
+          Math.atan2(
+            Math.sin(brng) * sinDr * cosLat1,
+            cosDr - sinLat1 * Math.sin(lat2),
+          );
+
+        return {
+          lat: (lat2 * 180) / Math.PI,
+          lon: (((lon2 * 180) / Math.PI + 540) % 360) - 180,
+        };
+      };
+
+      const makeFovPolygon = (lat, lon, dirDeg, fovDeg = 50, rangeM = 70) => {
+        // Construct a wedge polygon with apex at the camera position.
+        const half = fovDeg / 2;
+        const steps = 7;
+        const pts = [[lat, lon]];
+        for (let i = 0; i <= steps; i++) {
+          const a = dirDeg - half + (fovDeg * i) / steps;
+          const p = destPoint(lat, lon, a, rangeM);
+          pts.push([p.lat, p.lon]);
+        }
+        return L.polygon(pts, { className: "alpr-fov" });
+      };
+
+      const cameraIconHtml = () => {
+        // Simple inline SVG camera glyph. We rotate the outer div to match direction.
+        return `
+          <div class="alpr-camera" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <path d="M7 7h10l1.5 2H22v10H2V9h3.5L7 7Z" fill="#ff5d5d"/>
+              <path d="M12 11.2a3.3 3.3 0 1 0 0 6.6 3.3 3.3 0 0 0 0-6.6Z" fill="rgba(0,0,0,0.45)"/>
+              <path d="M12 12.4a2.1 2.1 0 1 0 0 4.2 2.1 2.1 0 0 0 0-4.2Z" fill="#0b0d10"/>
+            </svg>
+          </div>
+        `;
+      };
+
+      const makeCameraMarker = (lat, lon, dirDeg) => {
+        const icon = L.divIcon({
+          className: "",
+          html: cameraIconHtml(),
+          iconSize: [18, 18],
+          iconAnchor: [9, 9],
+        });
+        const m = L.marker([lat, lon], { icon });
+        if (dirDeg != null) {
+          // Rotate after Leaflet inserts the element.
+          m.on("add", () => {
+            const el = m.getElement();
+            if (!el) return;
+            const inner = el.querySelector(".alpr-camera");
+            if (!inner) return;
+            inner.style.transform = `rotate(${dirDeg}deg)`;
+          });
+        }
+        return m;
+      };
+
+      const bubbleIconHtml = (count) => {
+        let cls = "alpr-bubble";
+        if (count >= 100) cls += " xl";
+        else if (count >= 20) cls += " large";
+        else if (count < 10) cls += " small";
+        const text =
+          count >= 1000 ? `${Math.round(count / 100) / 10}k` : String(count);
+        return `<div class="${cls}" aria-hidden="true">${escapeHtml(text)}</div>`;
+      };
+
+      const makeBubbleMarker = (lat, lon, count) => {
+        // Cluster marker that zooms in when clicked.
+        const icon = L.divIcon({
+          className: "",
+          html: bubbleIconHtml(count),
+          iconSize: [34, 34],
+          iconAnchor: [17, 17],
+        });
+        const m = L.marker([lat, lon], { icon, interactive: true });
+        m.on("click", () => {
+          // Zoom in on bubble to naturally split clusters.
+          map.setView([lat, lon], Math.min(map.getZoom() + 2, 19), {
+            animate: true,
+          });
+        });
+        m.bindPopup(
+          `<strong>${count.toLocaleString()} ALPR cameras</strong><br/>Zoom in to expand.`,
+        );
+        return m;
+      };
+
+      let renderToken = 0;
+      const renderAlprs = () => {
+        // Viewport-based rendering for performance:
+        // - Only consider cameras inside current map bounds.
+        // - Cluster cameras into screen-space grid buckets.
+        // - Render bubbles at low zoom; individual cameras at higher zoom.
+        // renderToken prevents stale scheduled renders from doing work.
+        // Each call increments the token; only the most recent scheduled frame runs.
+        const token = ++renderToken;
+
+        // Debounce to avoid re-rendering multiple times per interaction.
+        // (Leaflet can emit both moveend and zoomend closely together.)
+        requestAnimationFrame(() => {
+          if (token !== renderToken) return;
+          if (!Array.isArray(alprNodes) || alprNodes.length === 0) return;
+
+          const bounds = map.getBounds();
+          const zoom = map.getZoom();
+
+          // Cluster in screen space. At low zooms, we show a small number of
+          // bubbles; as you zoom in, clusters naturally split into individuals.
+          // CLUSTER_MIN_COUNT:
+          // - below this count, we show individual cameras (up to a small sample)
+          // - at/above this count, we show a bubble marker with the count
+          const CLUSTER_MIN_COUNT = 4; // bubble only when >3
+          const clusterCellPxForZoom = (z) => {
+            // Larger cell size at lower zoom => more aggressive clustering.
+            if (z >= 13) return 18;
+            if (z >= 11) return 26;
+            if (z >= 9) return 40;
+            if (z >= 7) return 58;
+            return 78;
+          };
+          const cellPx = clusterCellPxForZoom(zoom);
+
+          // Show direction/fov wedges only at higher zoom to avoid clutter.
+          const SHOW_FOV = zoom >= 12;
+          // Hard caps to keep the map snappy.
+          const MAX_CANDIDATES = zoom >= 12 ? 6000 : 12000;
+          const MAX_MARKERS = zoom >= 12 ? 2500 : 900;
+
+          alprLayer.clearLayers();
+          alprLoadedCount = 0;
+
+          const clusters = new Map();
+          let candidateCount = 0;
+          for (const n of alprNodes) {
+            if (candidateCount >= MAX_CANDIDATES) break;
+            if (!bounds.contains([n.lat, n.lon])) continue;
+            candidateCount += 1;
+
+            const ll = L.latLng(n.lat, n.lon);
+            const pt = map.latLngToLayerPoint(ll);
+            const gx = Math.floor(pt.x / cellPx);
+            const gy = Math.floor(pt.y / cellPx);
+            const key = gx + "," + gy;
+
+            let c = clusters.get(key);
+            if (!c) {
+              c = { count: 0, sumLat: 0, sumLon: 0, samples: [] };
+              clusters.set(key, c);
+            }
+            c.count += 1;
+            c.sumLat += n.lat;
+            c.sumLon += n.lon;
+            if (c.samples.length < 3) c.samples.push(n);
+          }
+
+          // Render clusters, prioritizing higher counts to keep only a few bubbles at small scales.
+          const list = Array.from(clusters.values());
+          list.sort((a, b) => b.count - a.count);
+
+          let shownCams = 0;
+          let shownMarkers = 0;
+
+          for (const c of list) {
+            if (shownMarkers >= MAX_MARKERS) break;
+
+            if (c.count >= CLUSTER_MIN_COUNT) {
+              const lat = c.sumLat / c.count;
+              const lon = c.sumLon / c.count;
+              makeBubbleMarker(lat, lon, c.count).addTo(alprLayer);
+              shownMarkers += 1;
+              shownCams += c.count;
+              continue;
+            }
+
+            // Otherwise, draw up to 3 individual camera markers.
+            for (const n of c.samples) {
+              if (shownMarkers >= MAX_MARKERS) break;
+              const t = n.tags;
+              const operator = t.operator || t["surveillance:operator"] || "";
+              const manufacturer =
+                t.manufacturer || t["surveillance:manufacturer"] || "";
+              const brand = t.brand || t["surveillance:brand"] || "";
+              const directionRaw = t["camera:direction"] || t.direction || "";
+              const dirDeg = parseDirectionDeg(directionRaw);
+
+              const parts = [
+                operator && `Operator: ${escapeHtml(operator)}`,
+                manufacturer && `Manufacturer: ${escapeHtml(manufacturer)}`,
+                brand && `Brand: ${escapeHtml(brand)}`,
+                directionRaw &&
+                  `Direction: <code>${escapeHtml(String(directionRaw))}</code>`,
+                n.id != null &&
+                  `OSM node: <code>${escapeHtml(String(n.id))}</code>`,
+                `Coords: <code>${fmt(n.lat)}, ${fmt(n.lon)}</code>`,
+              ].filter(Boolean);
+
+              const popup = `<strong>ALPR camera</strong><br/>${parts.join("<br/>")}`;
+
+              makeCameraMarker(n.lat, n.lon, dirDeg)
+                .bindPopup(popup)
+                .addTo(alprLayer);
+              shownMarkers += 1;
+              shownCams += 1;
+
+              if (SHOW_FOV && dirDeg != null) {
+                makeFovPolygon(n.lat, n.lon, dirDeg).addTo(alprLayer);
+              }
+            }
+          }
+
+          alprLoadedCount = shownMarkers;
+
+          const total = alprNodes.length;
+          if (zoom < 12) {
+            setAlprStatus(
+              `Cams: ${shownCams.toLocaleString()} / ${total.toLocaleString()} (as ${shownMarkers.toLocaleString()} markers; zoom in to expand)`,
+            );
+          } else if (shownMarkers < total) {
+            setAlprStatus(
+              `Cams: ${shownMarkers.toLocaleString()} / ${total.toLocaleString()} visible`,
+            );
+          } else {
+            setAlprStatus(`Cams: ${shownMarkers.toLocaleString()} visible`);
+          }
+
+          // Keep the panel count in sync with the loaded dataset.
+          setAlprMeta({
+            datasetCount: total,
+            lastUpdatedText: alprLastUpdated || "--",
+          });
+        });
+      };
+
+      // Kick off ALPR loading after map is initialized.
+      // Expose a promise so routing can wait for cams when avoidance is enabled.
+      let alprLoadPromise = null;
+      alprLoadPromise = loadAlprs();
+
+      map.on("moveend zoomend", () => {
+        if (alprNodes.length) renderAlprs();
+      });
+
+      // Helpers
+      function escapeHtml(s) {
+        // Prevent HTML injection in popup strings.
+        return String(s)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/\"/g, "&quot;")
+          .replace(/'/g, "&#039;");
+      }
+
+      // -------------------------------------------------------------------
+      // Routing
+      // - Primary: OSRM demo server (road-based routing) for a Maps-like route.
+      // - Optional cam avoidance: iterative waypoint detour heuristic.
+      // - Fallback: local A* grid router (cam avoidance) for offline/blocked.
+      // -------------------------------------------------------------------
+
+      // Camera avoidance settings
+      // NOTE: this is a heuristic. We treat a camera as a "no-go" zone so OSRM
+      // is nudged to choose nearby side roads instead of passing under/near cams.
+      const FT_TO_M = 0.3048;
+      // User requirement: 100 ft avoidance radius.
+      const AVOID_CAMS_DEFAULT_RADIUS_M = 100 * FT_TO_M;
+      // If camera has direction, only avoid inside a forward cone (reduces over-avoidance).
+      const AVOID_CAMS_FOV_DEG = 70;
+
+      const R_EARTH_M = 6371000;
+      const degToRad = (d) => (d * Math.PI) / 180;
+      const radToDeg = (r) => (r * 180) / Math.PI;
+
+      const projectLocal = (lat0, lon0, lat, lon) => {
+        // Project lat/lon into a local (x,y) metric-ish coordinate system centered at (lat0, lon0).
+        // This treats Earth as locally flat (good enough for short routing windows).
+        const k = (Math.PI / 180) * R_EARTH_M;
+        const x = (lon - lon0) * Math.cos(degToRad(lat0)) * k;
+        const y = (lat - lat0) * k;
+        return { x, y };
+      };
+      const unprojectLocal = (lat0, lon0, x, y) => {
+        // Inverse of projectLocal().
+        const k = (Math.PI / 180) * R_EARTH_M;
+        const lat = lat0 + y / k;
+        const lon = lon0 + x / (Math.cos(degToRad(lat0)) * k);
+        return { lat, lon };
+      };
+
+      const haversineM = (a, b) => {
+        // Great-circle distance between two lat/lon points in meters.
+        const lat1 = degToRad(a.lat);
+        const lat2 = degToRad(b.lat);
+        const dLat = lat2 - lat1;
+        const dLon = degToRad(b.lng - a.lng);
+        const s1 = Math.sin(dLat / 2);
+        const s2 = Math.sin(dLon / 2);
+        const q = s1 * s1 + Math.cos(lat1) * Math.cos(lat2) * (s2 * s2);
+        return 2 * R_EARTH_M * Math.asin(Math.min(1, Math.sqrt(q)));
+      };
+
+      class MinHeap {
+        // Minimal binary heap used by the A* grid router.
+        constructor() {
+          this.a = [];
+        }
+        get size() {
+          return this.a.length;
+        }
+        push(item) {
+          const a = this.a;
+          a.push(item);
+          let i = a.length - 1;
+          while (i > 0) {
+            const p = (i - 1) >> 1;
+            if (a[p].f <= a[i].f) break;
+            [a[p], a[i]] = [a[i], a[p]];
+            i = p;
+          }
+        }
+        pop() {
+          const a = this.a;
+          if (a.length === 0) return null;
+          const top = a[0];
+          const last = a.pop();
+          if (a.length) {
+            a[0] = last;
+            let i = 0;
+            while (true) {
+              const l = i * 2 + 1;
+              const r = l + 1;
+              let m = i;
+              if (l < a.length && a[l].f < a[m].f) m = l;
+              if (r < a.length && a[r].f < a[m].f) m = r;
+              if (m === i) break;
+              [a[m], a[i]] = [a[i], a[m]];
+              i = m;
+            }
+          }
+          return top;
+        }
+      }
+
+      const buildObstacleBuckets = ({
+        lat0,
+        lon0,
+        minX,
+        minY,
+        maxX,
+        maxY,
+        bucketM,
+      }) => {
+        // Speed optimization:
+        // Put cameras into coarse buckets so "is there a camera near (x,y)?" doesn't scan all cameras.
+        const buckets = new Map();
+        const pad = bucketM * 2;
+
+        for (const n of alprNodes) {
+          const p = projectLocal(lat0, lon0, n.lat, n.lon);
+          const dirRaw = n.tags
+            ? n.tags["camera:direction"] || n.tags.direction
+            : "";
+          const dirDeg = parseDirectionDeg(dirRaw);
+          if (
+            p.x < minX - pad ||
+            p.x > maxX + pad ||
+            p.y < minY - pad ||
+            p.y > maxY + pad
+          ) {
+            continue;
+          }
+          const bi = Math.floor((p.x - minX) / bucketM);
+          const bj = Math.floor((p.y - minY) / bucketM);
+          const key = bi + "," + bj;
+          let arr = buckets.get(key);
+          if (!arr) {
+            arr = [];
+            buckets.set(key, arr);
+          }
+          arr.push({ x: p.x, y: p.y, dirDeg });
+        }
+        return buckets;
+      };
+
+      const fmtKm = (m) => {
+        if (!Number.isFinite(m)) return "";
+        if (m < 1000) return `${Math.round(m)} m`;
+        return `${(m / 1000).toFixed(1)} km`;
+      };
+
+      const fmtMin = (s) => {
+        if (!Number.isFinite(s)) return "";
+        const m = Math.round(s / 60);
+        if (m < 60) return `${m} min`;
+        const h = Math.floor(m / 60);
+        const mm = m % 60;
+        return `${h} h ${mm} min`;
+      };
+
+      const osrmRoutes = async (points) => {
+        // Query OSRM's public demo server for road routing.
+        // Returns an array of routes; we optionally pick the one with fewest camera hits.
+        // points: [{lat,lng}, ...]
+        const coords = points.map((p) => `${p.lng},${p.lat}`).join(";");
+        const url = new URL(
+          `https://router.project-osrm.org/route/v1/driving/${coords}`,
+        );
+        url.searchParams.set("overview", "full");
+        url.searchParams.set("geometries", "geojson");
+        url.searchParams.set("steps", "true");
+        // Ask OSRM for alternative routes so we can choose the best cam-safe option.
+        url.searchParams.set("alternatives", "true");
+
+        const res = await fetch(url.toString(), {
+          headers: { Accept: "application/json" },
+        });
+        if (!res.ok) throw new Error(`OSRM HTTP ${res.status}`);
+        const data = await res.json();
+        if (!data || data.code !== "Ok" || !Array.isArray(data.routes)) {
+          throw new Error("OSRM response not OK");
+        }
+        return data.routes;
+      };
+
+      const normalizeInstruction = (step) => {
+        // Convert an OSRM "step" object into a human-readable instruction string.
+        // step.maneuver.instruction (newer) not always present; fall back to type/modifier.
+        if (!step || typeof step !== "object") return "Continue";
+        if (step.maneuver && typeof step.maneuver.instruction === "string") {
+          return step.maneuver.instruction;
+        }
+        const type = (step.maneuver && step.maneuver.type) || "continue";
+        const mod = (step.maneuver && step.maneuver.modifier) || "";
+        const name = step.name ? ` onto ${step.name}` : "";
+        return `${type}${mod ? " " + mod : ""}${name}`;
+      };
+
+      const routeGeometryToLatLngs = (geojsonLine) => {
+        const coords =
+          geojsonLine &&
+          geojsonLine.coordinates &&
+          Array.isArray(geojsonLine.coordinates)
+            ? geojsonLine.coordinates
+            : [];
+        // OSRM gives [lon,lat]
+        return coords.map((c) => [c[1], c[0]]);
+      };
+
+      const buildCamBucketsForBox = ({
+        lat0,
+        lon0,
+        minX,
+        minY,
+        maxX,
+        maxY,
+        bucketM,
+      }) =>
+        buildObstacleBuckets({ lat0, lon0, minX, minY, maxX, maxY, bucketM });
+
+      const normDeg = (d) => ((d % 360) + 360) % 360;
+      const smallestAngleDiffDeg = (a, b) => {
+        const d = Math.abs(normDeg(a) - normDeg(b));
+        return Math.min(d, 360 - d);
+      };
+
+      // Our local projection uses x=east, y=north. Bearing degrees are 0=north, 90=east.
+      const bearingDegFromXY = (dx, dy) => {
+        const rad = Math.atan2(dx, dy);
+        return normDeg(radToDeg(rad));
+      };
+
+      const camSeesXY = ({ cam, x, y, radiusM, fovDeg }) => {
+        // Returns true if point (x,y) is within radius of the camera, AND (if direction exists)
+        // is inside the forward field-of-view cone.
+        const dx = x - cam.x;
+        const dy = y - cam.y;
+        const d2 = dx * dx + dy * dy;
+        const r2 = radiusM * radiusM;
+        if (d2 > r2) return false;
+        if (cam.dirDeg == null) return true;
+        const b = bearingDegFromXY(dx, dy);
+        return smallestAngleDiffDeg(cam.dirDeg, b) <= (fovDeg || 60) / 2;
+      };
+
+      const nearestCamDist2XY = ({ x, y, minX, minY, bucketM, buckets }) => {
+        // Used for detour scoring: estimate how "far" a waypoint is from the nearest camera.
+        const bi = Math.floor((x - minX) / bucketM);
+        const bj = Math.floor((y - minY) / bucketM);
+        let best = Infinity;
+        for (let di = -1; di <= 1; di++) {
+          for (let dj = -1; dj <= 1; dj++) {
+            const arr = buckets.get(bi + di + "," + (bj + dj));
+            if (!arr) continue;
+            for (const p of arr) {
+              const dx = p.x - x;
+              const dy = p.y - y;
+              const d2 = dx * dx + dy * dy;
+              if (d2 < best) best = d2;
+            }
+          }
+        }
+        return best;
+      };
+
+      const hasCamNearXY = ({
+        x,
+        y,
+        minX,
+        minY,
+        bucketM,
+        buckets,
+        radiusM,
+      }) => {
+        // Returns true if any camera's avoidance zone covers point (x,y).
+        // Uses bucket neighborhood search for performance.
+        const bi = Math.floor((x - minX) / bucketM);
+        const bj = Math.floor((y - minY) / bucketM);
+        const bucketRadius = Math.ceil(radiusM / bucketM) + 1;
+        for (let di = -bucketRadius; di <= bucketRadius; di++) {
+          for (let dj = -bucketRadius; dj <= bucketRadius; dj++) {
+            const arr = buckets.get(bi + di + "," + (bj + dj));
+            if (!arr) continue;
+            for (const cam of arr) {
+              if (
+                camSeesXY({
+                  cam,
+                  x,
+                  y,
+                  radiusM,
+                  fovDeg: AVOID_CAMS_FOV_DEG,
+                })
+              )
+                return true;
+            }
+          }
+        }
+        return false;
+      };
+
+      const findFirstCamViolationOnLine = ({ latlngs, radiusM }) => {
+        // Scan along a polyline and return the first sampled point that violates the camera radius.
+        // This is used to decide where to insert a detour waypoint.
+        if (!radiusM || radiusM <= 0) return null;
+        if (!Array.isArray(latlngs) || latlngs.length < 2) return null;
+
+        const a0 = { lat: latlngs[0][0], lng: latlngs[0][1] };
+        const b0 = {
+          lat: latlngs[latlngs.length - 1][0],
+          lng: latlngs[latlngs.length - 1][1],
+        };
+        const lat0 = (a0.lat + b0.lat) / 2;
+        const lon0 = (a0.lng + b0.lng) / 2;
+
+        // Build a generous bounding box around the polyline.
+        let minLat = Infinity,
+          maxLat = -Infinity,
+          minLon = Infinity,
+          maxLon = -Infinity;
+        for (const [lat, lon] of latlngs) {
+          minLat = Math.min(minLat, lat);
+          maxLat = Math.max(maxLat, lat);
+          minLon = Math.min(minLon, lon);
+          maxLon = Math.max(maxLon, lon);
+        }
+
+        const padM = radiusM * 3;
+        const pMin = projectLocal(lat0, lon0, minLat, minLon);
+        const pMax = projectLocal(lat0, lon0, maxLat, maxLon);
+
+        const minX = Math.min(pMin.x, pMax.x) - padM;
+        const maxX = Math.max(pMin.x, pMax.x) + padM;
+        const minY = Math.min(pMin.y, pMax.y) - padM;
+        const maxY = Math.max(pMin.y, pMax.y) + padM;
+
+        const bucketM = Math.max(200, Math.min(700, radiusM * 3));
+        const buckets = buildCamBucketsForBox({
+          lat0,
+          lon0,
+          minX,
+          minY,
+          maxX,
+          maxY,
+          bucketM,
+        });
+
+        // Segment sampling (more robust than sparse vertex checks).
+        const sampleStepM = Math.max(10, Math.min(25, radiusM / 2));
+        for (let i = 0; i < latlngs.length - 1; i++) {
+          const a = latlngs[i];
+          const b = latlngs[i + 1];
+          const aXY = projectLocal(lat0, lon0, a[0], a[1]);
+          const bXY = projectLocal(lat0, lon0, b[0], b[1]);
+          const dx = bXY.x - aXY.x;
+          const dy = bXY.y - aXY.y;
+          const segLen = Math.hypot(dx, dy);
+          const steps = Math.max(1, Math.ceil(segLen / sampleStepM));
+          for (let s = 0; s <= steps; s++) {
+            const t = s / steps;
+            const x = aXY.x + dx * t;
+            const y = aXY.y + dy * t;
+            if (
+              hasCamNearXY({
+                x,
+                y,
+                minX,
+                minY,
+                bucketM,
+                buckets,
+                radiusM,
+              })
+            ) {
+              const ll = unprojectLocal(lat0, lon0, x, y);
+              return {
+                idx: i,
+                t,
+                hitLat: ll.lat,
+                hitLng: ll.lon,
+                hitX: x,
+                hitY: y,
+                segAX: aXY.x,
+                segAY: aXY.y,
+                segBX: bXY.x,
+                segBY: bXY.y,
+                lat0,
+                lon0,
+                minX,
+                minY,
+                maxX,
+                maxY,
+                bucketM,
+                buckets,
+              };
+            }
+          }
+        }
+        return null;
+      };
+
+      const estimateCamHitsOnLine = ({ latlngs, radiusM }) => {
+        // Estimate how many times a polyline enters the camera avoidance radius.
+        // It's a heuristic (sampling-based) and is capped for runtime.
+        if (!radiusM || radiusM <= 0) return 0;
+        if (!Array.isArray(latlngs) || latlngs.length < 2) return 0;
+
+        const a0 = { lat: latlngs[0][0], lng: latlngs[0][1] };
+        const b0 = {
+          lat: latlngs[latlngs.length - 1][0],
+          lng: latlngs[latlngs.length - 1][1],
+        };
+        const lat0 = (a0.lat + b0.lat) / 2;
+        const lon0 = (a0.lng + b0.lng) / 2;
+
+        let minLat = Infinity,
+          maxLat = -Infinity,
+          minLon = Infinity,
+          maxLon = -Infinity;
+        for (const [lat, lon] of latlngs) {
+          minLat = Math.min(minLat, lat);
+          maxLat = Math.max(maxLat, lat);
+          minLon = Math.min(minLon, lon);
+          maxLon = Math.max(maxLon, lon);
+        }
+
+        const padM = radiusM * 3;
+        const pMin = projectLocal(lat0, lon0, minLat, minLon);
+        const pMax = projectLocal(lat0, lon0, maxLat, maxLon);
+        const minX = Math.min(pMin.x, pMax.x) - padM;
+        const maxX = Math.max(pMin.x, pMax.x) + padM;
+        const minY = Math.min(pMin.y, pMax.y) - padM;
+        const maxY = Math.max(pMin.y, pMax.y) + padM;
+        const bucketM = Math.max(200, Math.min(700, radiusM * 3));
+        const buckets = buildCamBucketsForBox({
+          lat0,
+          lon0,
+          minX,
+          minY,
+          maxX,
+          maxY,
+          bucketM,
+        });
+
+        const sampleStepM = Math.max(10, Math.min(25, radiusM / 2));
+        let hits = 0;
+        const HIT_CAP = 40;
+        for (let i = 0; i < latlngs.length - 1; i++) {
+          if (hits >= HIT_CAP) break;
+          const a = latlngs[i];
+          const b = latlngs[i + 1];
+          const aXY = projectLocal(lat0, lon0, a[0], a[1]);
+          const bXY = projectLocal(lat0, lon0, b[0], b[1]);
+          const dx = bXY.x - aXY.x;
+          const dy = bXY.y - aXY.y;
+          const segLen = Math.hypot(dx, dy);
+          const steps = Math.max(1, Math.ceil(segLen / sampleStepM));
+          for (let s = 0; s <= steps; s++) {
+            if (hits >= HIT_CAP) break;
+            const t = s / steps;
+            const x = aXY.x + dx * t;
+            const y = aXY.y + dy * t;
+            if (
+              hasCamNearXY({
+                x,
+                y,
+                minX,
+                minY,
+                bucketM,
+                buckets,
+                radiusM,
+              })
+            ) {
+              hits++;
+              // Skip forward ~one radius to avoid counting the same camera repeatedly.
+              s += Math.ceil(radiusM / sampleStepM);
+            }
+          }
+        }
+        return hits;
+      };
+
+      const chooseDetourWaypoint = ({ latlngs, hit, radiusM }) => {
+        // Given a violation point along the route, choose a nearby waypoint that attempts
+        // to "push" OSRM onto a side road.
+        //
+        // Approach:
+        // - compute the segment normal vector
+        // - create candidates offset left/right of the segment
+        // - score them by (not near cameras) and distance to nearest cam
+        const ax = hit.segAX;
+        const ay = hit.segAY;
+        const bx = hit.segBX;
+        const by = hit.segBY;
+        const tx = bx - ax;
+        const ty = by - ay;
+        const tl = Math.hypot(tx, ty) || 1;
+        const nx = -ty / tl;
+        const ny = tx / tl;
+
+        const baseX = hit.hitX;
+        const baseY = hit.hitY;
+        const offset1 = radiusM * 3.2;
+        const offset2 = radiusM * 4.6;
+        const fwd = radiusM * 1.3;
+
+        // Generate a small set of waypoint candidates around the problem segment.
+        // Goal: force OSRM to snap to a nearby parallel/side road.
+        const candidates = [
+          { x: baseX + nx * offset1, y: baseY + ny * offset1 },
+          { x: baseX - nx * offset1, y: baseY - ny * offset1 },
+          { x: baseX + nx * offset2, y: baseY + ny * offset2 },
+          { x: baseX - nx * offset2, y: baseY - ny * offset2 },
+          // Slightly forward/back to help snap to different connectors.
+          {
+            x: baseX + nx * offset1 + (tx / tl) * fwd,
+            y: baseY + ny * offset1 + (ty / tl) * fwd,
+          },
+          {
+            x: baseX + nx * offset1 - (tx / tl) * fwd,
+            y: baseY + ny * offset1 - (ty / tl) * fwd,
+          },
+          {
+            x: baseX - nx * offset1 + (tx / tl) * fwd,
+            y: baseY - ny * offset1 + (ty / tl) * fwd,
+          },
+          {
+            x: baseX - nx * offset1 - (tx / tl) * fwd,
+            y: baseY - ny * offset1 - (ty / tl) * fwd,
+          },
+        ];
+
+        // Score: prefer candidate with no cams inside radius; tie-break by increasing
+        // distance to nearest cam.
+        const score = (c) => {
+          const near = hasCamNearXY({
+            x: c.x,
+            y: c.y,
+            minX: hit.minX,
+            minY: hit.minY,
+            bucketM: hit.bucketM,
+            buckets: hit.buckets,
+            radiusM,
+          });
+          const nearestD2 = nearestCamDist2XY({
+            x: c.x,
+            y: c.y,
+            minX: hit.minX,
+            minY: hit.minY,
+            bucketM: hit.bucketM,
+            buckets: hit.buckets,
+          });
+          const dx = c.x - baseX;
+          const dy = c.y - baseY;
+          const extra2 = dx * dx + dy * dy;
+          // Prefer: not near cams, further from cams, smaller deviation.
+          return (near ? 1 : 0) * 1e12 - nearestD2 + extra2 * 0.05;
+        };
+
+        let best = candidates[0];
+        let bestScore = score(best);
+        for (let i = 1; i < candidates.length; i++) {
+          const s = score(candidates[i]);
+          if (s < bestScore) {
+            bestScore = s;
+            best = candidates[i];
+          }
+        }
+        const ll = unprojectLocal(hit.lat0, hit.lon0, best.x, best.y);
+        return { lat: ll.lat, lng: ll.lon };
+      };
+
+      const computeOsrmWithAvoid = async ({ a, b, avoidRadiusM }) => {
+        // Camera avoidance heuristic (online):
+        // - request OSRM routes (including alternatives)
+        // - estimate camera hits for each route and pick the best
+        // - if the best still violates the avoid radius, insert a detour waypoint and retry
+        // Iteratively add at most 2 detour waypoints.
+        const points = [a, b];
+        for (let iter = 0; iter < 3; iter++) {
+          const routes = await osrmRoutes(points);
+          if (!routes.length) throw new Error("OSRM returned no routes");
+
+          // Pick the best route.
+          let bestRoute = routes[0];
+          let bestLatLngs = routeGeometryToLatLngs(bestRoute.geometry);
+          if (avoidRadiusM) {
+            let bestHitCount = estimateCamHitsOnLine({
+              latlngs: bestLatLngs,
+              radiusM: avoidRadiusM,
+            });
+            let bestDur = Number(bestRoute.duration) || Infinity;
+
+            for (let i = 1; i < routes.length; i++) {
+              const r = routes[i];
+              const ll = routeGeometryToLatLngs(r.geometry);
+              const hits = estimateCamHitsOnLine({
+                latlngs: ll,
+                radiusM: avoidRadiusM,
+              });
+              const dur = Number(r.duration) || Infinity;
+
+              // Primary objective: minimize hits. Secondary: minimize duration.
+              if (
+                hits < bestHitCount ||
+                (hits === bestHitCount && dur < bestDur)
+              ) {
+                bestRoute = r;
+                bestLatLngs = ll;
+                bestHitCount = hits;
+                bestDur = dur;
+              }
+            }
+          }
+
+          const route = bestRoute;
+          const latlngs = bestLatLngs;
+          if (!avoidRadiusM) return { route, latlngs, pointsUsed: points };
+
+          const hit = findFirstCamViolationOnLine({
+            latlngs,
+            radiusM: avoidRadiusM,
+          });
+          if (!hit) return { route, latlngs, pointsUsed: points };
+
+          if (points.length >= 4) {
+            // Too many waypoints; stop trying to avoid.
+            return {
+              route,
+              latlngs,
+              pointsUsed: points,
+              warning: "Could not fully avoid cams",
+            };
+          }
+          const via = chooseDetourWaypoint({
+            latlngs,
+            hit,
+            radiusM: avoidRadiusM,
+          });
+          points.splice(points.length - 1, 0, via);
+        }
+        const routes = await osrmRoutes(points);
+        const route = routes[0];
+        const latlngs = routeGeometryToLatLngs(route.geometry);
+        return {
+          route,
+          latlngs,
+          pointsUsed: points,
+          warning: "Could not fully avoid cams",
+        };
+      };
+
+      const computeGridAvoidRoute = async ({ a, b, avoidRadiusM }) => {
+        // Offline / fallback router:
+        // - Build a local projected grid around start/end
+        // - Mark cells near cameras as blocked
+        // - Run A* over the grid
+        // Result is an approximate polyline (not snapped to roads).
+        if (!Array.isArray(alprNodes) || alprNodes.length === 0) {
+          throw new Error("ALPR nodes not loaded");
+        }
+
+        // Local projection origin near the mid-point.
+        const lat0 = (a.lat + b.lat) / 2;
+        const lon0 = (a.lng + b.lng) / 2;
+        const aXY = projectLocal(lat0, lon0, a.lat, a.lng);
+        const bXY = projectLocal(lat0, lon0, b.lat, b.lng);
+        const dxAB = bXY.x - aXY.x;
+        const dyAB = bXY.y - aXY.y;
+        const dAB = Math.hypot(dxAB, dyAB);
+        const marginM = Math.max(700, dAB * 0.28);
+
+        const minX = Math.min(aXY.x, bXY.x) - marginM;
+        const maxX = Math.max(aXY.x, bXY.x) + marginM;
+        const minY = Math.min(aXY.y, bXY.y) - marginM;
+        const maxY = Math.max(aXY.y, bXY.y) + marginM;
+
+        // Adaptive grid step: keep biggest dimension ~130 cells.
+        const widthM = maxX - minX;
+        const heightM = maxY - minY;
+        const maxDim = Math.max(widthM, heightM);
+        const stepM = Math.max(70, Math.min(700, Math.ceil(maxDim / 130)));
+
+        const avoidM = Math.max(
+          60,
+          Math.min(250, avoidRadiusM || stepM * 0.95),
+        );
+
+        const cols = Math.max(7, Math.ceil(widthM / stepM) + 1);
+        const rows = Math.max(7, Math.ceil(heightM / stepM) + 1);
+        const nCells = cols * rows;
+
+        if (nCells > 32000) throw new Error("Grid cap exceeded");
+
+        const toCell = (p) => ({
+          i: Math.max(
+            0,
+            Math.min(cols - 1, Math.floor((p.x - minX) / stepM + 0.5)),
+          ),
+          j: Math.max(
+            0,
+            Math.min(rows - 1, Math.floor((p.y - minY) / stepM + 0.5)),
+          ),
+        });
+        const cellCenter = (i, j) => ({
+          x: minX + i * stepM,
+          y: minY + j * stepM,
+        });
+        const keyOf = (i, j) => j * cols + i;
+
+        const start = toCell(aXY);
+        const goal = toCell(bXY);
+
+        const buckets = buildObstacleBuckets({
+          lat0,
+          lon0,
+          minX,
+          minY,
+          maxX,
+          maxY,
+          bucketM: Math.max(stepM, avoidM),
+        });
+
+        const isBlockedRaw = (i, j) => {
+          const c = cellCenter(i, j);
+          const bi = Math.floor((c.x - minX) / Math.max(stepM, avoidM));
+          const bj = Math.floor((c.y - minY) / Math.max(stepM, avoidM));
+          const r2 = avoidM * avoidM;
+          const bucketRadius = Math.ceil(avoidM / Math.max(stepM, avoidM)) + 2;
+          for (let di = -bucketRadius; di <= bucketRadius; di++) {
+            for (let dj = -bucketRadius; dj <= bucketRadius; dj++) {
+              const arr = buckets.get(bi + di + "," + (bj + dj));
+              if (!arr) continue;
+              for (const p of arr) {
+                const dx = p.x - c.x;
+                const dy = p.y - c.y;
+                if (dx * dx + dy * dy <= r2) return true;
+              }
+            }
+          }
+          return false;
+        };
+
+        const findNearestFree = (base) => {
+          const maxR = 14;
+          for (let r = 0; r <= maxR; r++) {
+            for (let di = -r; di <= r; di++) {
+              for (let dj = -r; dj <= r; dj++) {
+                const i = base.i + di;
+                const j = base.j + dj;
+                if (i < 0 || j < 0 || i >= cols || j >= rows) continue;
+                if (!isBlockedRaw(i, j)) return { i, j };
+              }
+            }
+          }
+          return base;
+        };
+
+        // FIX: start/goal were never nudged because they were always treated as unblocked.
+        // We first nudge using raw blocking, then allow the final start/goal cells.
+        const startCell = isBlockedRaw(start.i, start.j)
+          ? findNearestFree(start)
+          : start;
+        const goalCell = isBlockedRaw(goal.i, goal.j)
+          ? findNearestFree(goal)
+          : goal;
+        const startK = keyOf(startCell.i, startCell.j);
+        const goalK = keyOf(goalCell.i, goalCell.j);
+
+        const isBlocked = (i, j) => {
+          const k = keyOf(i, j);
+          if (k === startK || k === goalK) return false;
+          return isBlockedRaw(i, j);
+        };
+
+        const g = new Float64Array(nCells);
+        const f = new Float64Array(nCells);
+        const parent = new Int32Array(nCells);
+        const closed = new Uint8Array(nCells);
+        for (let k = 0; k < nCells; k++) {
+          g[k] = Infinity;
+          f[k] = Infinity;
+          parent[k] = -1;
+          closed[k] = 0;
+        }
+
+        const h = (i, j) => {
+          const dx = (goalCell.i - i) * stepM;
+          const dy = (goalCell.j - j) * stepM;
+          return Math.hypot(dx, dy);
+        };
+
+        const open = new MinHeap();
+        g[startK] = 0;
+        f[startK] = h(startCell.i, startCell.j);
+        open.push({ k: startK, f: f[startK] });
+
+        const neighbors = [
+          [-1, 0, 1],
+          [1, 0, 1],
+          [0, -1, 1],
+          [0, 1, 1],
+          [-1, -1, Math.SQRT2],
+          [1, -1, Math.SQRT2],
+          [-1, 1, Math.SQRT2],
+          [1, 1, Math.SQRT2],
+        ];
+
+        let expanded = 0;
+        const EXPAND_CAP = 90000;
+        while (open.size) {
+          const cur = open.pop();
+          if (!cur) break;
+          const ck = cur.k;
+          if (closed[ck]) continue;
+          closed[ck] = 1;
+          expanded++;
+          if (expanded > EXPAND_CAP)
+            throw new Error("Grid routing aborted (cap)");
+          if (ck === goalK) break;
+          const ci = ck % cols;
+          const cj = (ck - ci) / cols;
+          for (const [di, dj, mult] of neighbors) {
+            const ni = ci + di;
+            const nj = cj + dj;
+            if (ni < 0 || nj < 0 || ni >= cols || nj >= rows) continue;
+            if (isBlocked(ni, nj)) continue;
+            const nk = keyOf(ni, nj);
+            if (closed[nk]) continue;
+            const ng = g[ck] + mult * stepM;
+            if (ng < g[nk]) {
+              g[nk] = ng;
+              parent[nk] = ck;
+              const nf = ng + h(ni, nj);
+              f[nk] = nf;
+              open.push({ k: nk, f: nf });
+            }
+          }
+        }
+
+        if (!Number.isFinite(g[goalK])) throw new Error("No grid route found");
+
+        const keys = [];
+        let walk = goalK;
+        keys.push(walk);
+        while (walk !== startK) {
+          const p = parent[walk];
+          if (p < 0) break;
+          walk = p;
+          keys.push(walk);
+        }
+        keys.reverse();
+
+        const latlngs = keys.map((k) => {
+          const i = k % cols;
+          const j = (k - i) / cols;
+          const c = cellCenter(i, j);
+          const ll = unprojectLocal(lat0, lon0, c.x, c.y);
+          return [ll.lat, ll.lon];
+        });
+        latlngs[0] = [a.lat, a.lng];
+        latlngs[latlngs.length - 1] = [b.lat, b.lng];
+
+        return {
+          latlngs,
+          approxMeters: g[goalK],
+          stepsCount: keys.length,
+          avoidM,
+        };
+      };
+
+      const computeRoute = async () => {
+        // Compute and draw a route between routeA (origin) and routeB (destination).
+        // Currently always uses camera avoidance at 100 ft (see constants above).
+        // AUDIT NOTE: There is no UI toggle yet; to disable, set avoidRadiusM = 0.
+        if (!routeA || !routeB) {
+          setStatus("Set Start and Destination.", "warn");
+          return;
+        }
+
+        renderRouteEndpoints();
+        const avoidRadiusM = AVOID_CAMS_DEFAULT_RADIUS_M;
+
+        // If we're avoiding cameras, wait briefly for ALPR data to load.
+        if (avoidRadiusM > 0 && alprLoadPromise) {
+          try {
+            await alprLoadPromise;
+          } catch {
+            // If camera data fails to load, we still route without avoidance.
+          }
+        }
+
+        // Prefer OSRM for a road-like route.
+        setStatus("Routing…", "warn");
+        try {
+          const { route, latlngs, warning } = await computeOsrmWithAvoid({
+            a: routeA,
+            b: routeB,
+            avoidRadiusM,
+          });
+
+          if (routeLine) map.removeLayer(routeLine);
+          routeLine = L.polyline(latlngs, {
+            color: "#4aa3ff",
+            weight: 5,
+            opacity: 0.92,
+            lineJoin: "round",
+          }).addTo(map);
+          map.fitBounds(routeLine.getBounds(), { padding: [30, 110] });
+
+          const leg = route.legs && route.legs[0];
+          const steps =
+            leg && Array.isArray(leg.steps)
+              ? leg.steps.map(
+                  (s) => `${normalizeInstruction(s)} (${fmtKm(s.distance)})`,
+                )
+              : [];
+
+          // AUDIT NOTE:
+          // `steps` is computed but not displayed because the UI list was removed.
+          // If you re-introduce a step list, wire `setSteps(steps)` here.
+          void warning;
+          return;
+        } catch (e) {
+          // Fall back to grid router.
+          setStatus(
+            `Online route failed (${String(e && e.message ? e.message : e)}). Falling back…`,
+            "warn",
+          );
+        }
+
+        try {
+          const res = await computeGridAvoidRoute({
+            a: routeA,
+            b: routeB,
+            avoidRadiusM,
+          });
+          if (routeLine) map.removeLayer(routeLine);
+          routeLine = L.polyline(res.latlngs, {
+            color: "#4aa3ff",
+            weight: 5,
+            opacity: 0.9,
+            lineJoin: "round",
+            dashArray: "6 6",
+          }).addTo(map);
+          map.fitBounds(routeLine.getBounds(), { padding: [30, 110] });
+          // Route is drawn on the map; no additional UI.
+        } catch (e) {
+          setStatus(
+            `No route found. Try zooming in, moving start/destination, or disabling Avoid cams.`,
+            "bad",
+          );
+        }
+      };
+    </script>
+  </body>
+</html>

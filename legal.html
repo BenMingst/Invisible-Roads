@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Invisible Roads — Legal & License</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #0b0d10;
+        --panel: color-mix(in oklab, var(--bg) 86%, white);
+        --text: #e8eef6;
+        --muted: #a9b3c1;
+        --border: color-mix(in oklab, var(--text) 20%, transparent);
+        --accent: #4aa3ff;
+      }
+
+      @media (prefers-color-scheme: light) {
+        :root {
+          --bg: #f6f7f9;
+          --panel: #ffffff;
+          --text: #101419;
+          --muted: #5b6777;
+          --border: rgba(16, 20, 25, 0.14);
+          --accent: #0b66ff;
+        }
+      }
+
+      html,
+      body {
+        height: 100%;
+        margin: 0;
+        background: var(--bg);
+        color: var(--text);
+        font-family:
+          system-ui,
+          -apple-system,
+          Segoe UI,
+          Roboto,
+          Helvetica,
+          Arial,
+          "Apple Color Emoji",
+          "Segoe UI Emoji";
+      }
+
+      a {
+        color: var(--accent);
+      }
+
+      .wrap {
+        max-width: 880px;
+        margin: 0 auto;
+        padding: 18px;
+      }
+
+      .card {
+        background: color-mix(in oklab, var(--panel) 92%, transparent);
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        padding: 14px;
+      }
+
+      h1 {
+        margin: 0 0 6px;
+        font-size: 20px;
+      }
+
+      h2 {
+        margin: 18px 0 8px;
+        font-size: 16px;
+      }
+
+      p,
+      li {
+        line-height: 1.45;
+        color: color-mix(in oklab, var(--text) 92%, var(--muted));
+      }
+
+      .back {
+        display: inline-block;
+        margin-bottom: 10px;
+        text-decoration: none;
+      }
+
+      .small {
+        font-size: 12.5px;
+        color: var(--muted);
+      }
+
+      code,
+      pre {
+        font-family:
+          ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
+          "Liberation Mono", "Courier New", monospace;
+      }
+    </style>
+  </head>
+
+  <body>
+    <div class="wrap">
+      <a class="back" href="./">&larr; Back to map</a>
+      <div class="card">
+        <h1>Legal & License</h1>
+
+        <h2>Disclaimer</h2>
+        <p>
+          Invisible Roads is provided for informational purposes only. Routes
+          and map overlays may be inaccurate, incomplete, outdated, or
+          unavailable. You are responsible for verifying your route, complying
+          with laws and regulations, and operating safely.
+        </p>
+        <p>
+          <strong>NO WARRANTY.</strong> THE SOFTWARE IS PROVIDED “AS IS”,
+          WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT
+          LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
+          PURPOSE AND NONINFRINGEMENT.
+        </p>
+        <p>
+          <strong>LIMITATION OF LIABILITY.</strong> IN NO EVENT SHALL THE
+          AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+          LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+          ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+          OTHER DEALINGS IN THE SOFTWARE.
+        </p>
+
+        <h2>License</h2>
+        <p>
+          Invisible Roads is released under the MIT License. Read the full text
+          here:
+          <a href="./LICENSE">LICENSE</a>.
+        </p>
+
+        <h2>Map data</h2>
+        <p>
+          ALPR camera points are sourced from OpenStreetMap contributors via the
+          Overpass API. OpenStreetMap data is available under the Open Database
+          License (ODbL).
+        </p>
+      </div>
+    </div>
+  </body>
+</html>
